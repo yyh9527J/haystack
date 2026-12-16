@@ -5,6 +5,7 @@
 import json
 import re
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, best_match
@@ -14,8 +15,8 @@ from haystack import logging
 from haystack.components.agents.state.state import State
 from haystack.components.agents.state.state_utils import replace_values
 from haystack.core.serialization import default_from_dict, default_to_dict
-from haystack.dataclasses import ChatMessage, ChatRole
-from haystack.hooks.utils import _SYSTEM_REMINDER_META_KEY, _is_system_reminder
+from haystack.dataclasses import ChatMessage
+from haystack.hooks.utils import _SYSTEM_REMINDER_META_KEY
 from haystack.utils.type_serialization import deserialize_type, serialize_type
 
 logger = logging.getLogger(__name__)
@@ -38,8 +39,9 @@ class StructuredOutputHook:
 
     When the reply is not valid JSON or does not match the schema, and retries are left, the hook adds a user
     message describing the error and keeps the Agent running so the model can correct its reply. Retries count
-    toward `max_agent_steps`. When no retries are left, or the Agent stops on an exit condition other than a text
-    reply, `None` is stored under `state_key`.
+    toward `max_agent_steps`. The retries used are tracked per Agent run and are independent of the conversation
+    history, so compaction removing earlier correction messages does not reset the retry count. When no retries are
+    left, or the Agent stops on an exit condition other than a text reply, `None` is stored under `state_key`.
 
     When an earlier `on_exit` hook has already set `continue_run`, the hook skips parsing and parses the reply at
     the next exit instead.
@@ -94,7 +96,8 @@ class StructuredOutputHook:
         :param state_key: The `State` key the parsed reply is stored under. It must be declared in the Agent's
             `state_schema`. Defaults to `"structured_output"`.
         :param max_retries: How many times the model is asked to correct a reply that is not valid JSON or does not
-            match the schema. Defaults to 2. Set it to 0 to store `None` on the first failure.
+            match the schema. Defaults to 2. Set it to 0 to store `None` on the first failure. The retry budget applies
+            to a single Agent run.
         :raises ValueError: If `schema` is not a valid JSON schema, or if `max_retries` is negative.
         :raises TypeError: If `schema` is neither a Pydantic model nor a dict.
         """
@@ -119,6 +122,9 @@ class StructuredOutputHook:
         self.state_key = state_key
         self.max_retries = max_retries
         self._schema_text = json.dumps(json_schema, indent=2, ensure_ascii=False)
+        # Retries requested per Agent run. Keyed by the run's State so concurrent runs sharing this hook stay isolated
+        # and the counter is discarded together with the State.
+        self._retries_requested: WeakKeyDictionary[State, int] = WeakKeyDictionary()
 
     def run(self, state: State) -> None:
         """
@@ -151,11 +157,12 @@ class StructuredOutputHook:
         messages = state.data["messages"]
         parsed, error = self._parse(text=messages[-1].text)
         if error is None:
+            self._retries_requested.pop(state, None)
             state.set(self.state_key, parsed, handler_override=replace_values)
             return
 
         state.set(self.state_key, None, handler_override=replace_values)
-        retries_used = _count_corrections(messages=messages)
+        retries_used = self._retries_requested.get(state, 0)
         if retries_used >= self.max_retries:
             logger.warning(
                 "The Agent's final reply could not be parsed as structured output after {retries} retries: {error}",
@@ -171,6 +178,7 @@ class StructuredOutputHook:
             f"Reply again with only JSON that matches this JSON schema:\n{self._schema_text}",
             meta={_CORRECTION_META_KEY: True, _SYSTEM_REMINDER_META_KEY: True},
         )
+        self._retries_requested[state] = retries_used + 1
         state.set("messages", [correction])
         state.set("continue_run", True)
 
@@ -221,31 +229,6 @@ class StructuredOutputHook:
         if isinstance(init_params.get("schema"), str):
             data = {**data, "init_parameters": {**init_params, "schema": deserialize_type(init_params["schema"])}}
         return default_from_dict(cls, data=data)
-
-
-def _count_corrections(messages: list[ChatMessage]) -> int:
-    """
-    Count the correction messages the hook added since the last message from the user.
-
-    Only the current turn is counted, so corrections from earlier turns of a multi-turn conversation don't use up
-    the retries of the current one. System reminders added by other hooks are not user turns, so they are skipped.
-    """
-    count = 0
-    # Walk back from the newest message
-    for message in reversed(messages):
-        # Skip all non-user messages, including the assistant's reply and any tool results
-        if not message.is_from(ChatRole.USER):
-            continue
-        # Count the corrections this hook added. Check this first: a correction may also carry the system reminder tag
-        if message.meta.get(_CORRECTION_META_KEY):
-            count += 1
-            continue
-        # Reminders that hooks such as `StepBudgetReminderHook` add as user messages don't start a new turn
-        if _is_system_reminder(message=message):
-            continue
-        # Any other user message is the start of the current turn, so stop counting
-        break
-    return count
 
 
 def _strip_code_fence(text: str) -> str:

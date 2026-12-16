@@ -1,0 +1,7 @@
+fixes:
+  - |
+    Fix ``StructuredOutputHook`` losing track of the retries it already requested when
+    context compaction, for example ``CompactionHook`` with ``SlidingWindowCompactor``,
+    removes earlier correction messages from the conversation. The retries used are now
+    tracked per Agent run, so the hook stops asking for corrections after ``max_retries``
+    instead of continuing until ``max_agent_steps`` is reached.

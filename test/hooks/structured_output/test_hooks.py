@@ -11,12 +11,14 @@ from pydantic import BaseModel, Field, RootModel
 from haystack.components.agents import Agent
 from haystack.components.agents.state import State
 from haystack.components.generators.chat import MockChatGenerator
-from haystack.dataclasses import ChatMessage
+from haystack.dataclasses import ChatMessage, ToolCall
 from haystack.hooks import hook
 from haystack.hooks.budget import StepBudgetReminderHook
+from haystack.hooks.compaction import CompactionHook, SlidingWindowCompactor
 from haystack.hooks.structured_output import StructuredOutputHook
-from haystack.hooks.structured_output.hooks import _CORRECTION_META_KEY, _count_corrections
-from haystack.hooks.utils import _SYSTEM_REMINDER_META_KEY, _is_system_reminder
+from haystack.hooks.structured_output.hooks import _CORRECTION_META_KEY
+from haystack.hooks.utils import _is_system_reminder
+from haystack.tools import tool
 
 
 class CityInfo(BaseModel):
@@ -202,19 +204,62 @@ class TestStructuredOutputHook:
         assert sum(1 for m in result["messages"] if m.meta.get(_CORRECTION_META_KEY)) == 1
         assert "after 1 retries" in caplog.text
 
-    def test_count_corrections_counts_corrections_that_are_also_tagged_as_system_reminders(self):
-        correction = ChatMessage.from_user(
-            "Your previous reply could not be used", meta={_CORRECTION_META_KEY: True, _SYSTEM_REMINDER_META_KEY: True}
+    def test_compaction_does_not_reset_the_retry_count(self):
+        @tool
+        def find_city() -> str:
+            """Search the city index."""
+            return "\n".join(
+                f"City {i}: Paris, map index {i}, name: Paris, population: {i * 2500}." for i in range(135)
+            )
+
+        calls = []
+
+        def answer(messages):
+            calls.append(1)
+            if len(calls) % 2 == 1:
+                return ChatMessage.from_assistant(
+                    tool_calls=[ToolCall(tool_name="find_city", arguments={}, id=f"q{len(calls)}")]
+                )
+            return '{"city": "Paris"}'
+
+        agent = Agent(
+            chat_generator=MockChatGenerator(response_fn=answer, meta={"usage": {}}),
+            tools=[find_city],
+            state_schema={"structured_output": {"type": dict}},
+            hooks={
+                "before_llm": [
+                    CompactionHook(
+                        compactor=SlidingWindowCompactor(), context_window=8192, compact_at=0.5, compact_to=0.3
+                    )
+                ],
+                "on_exit": [
+                    StructuredOutputHook(schema={"type": "object", "required": ["city", "country"]}, max_retries=2)
+                ],
+            },
+            max_agent_steps=10,
         )
-        messages = [
-            ChatMessage.from_user("Tell me about Paris"),
-            ChatMessage.from_assistant("not json"),
-            correction,
-            ChatMessage.from_assistant("not json"),
-            correction,
-            ChatMessage.from_assistant("not json"),
-        ]
-        assert _count_corrections(messages=messages) == 2
+        agent.warm_up()
+        result = agent.run(messages=[ChatMessage.from_user("Verify city and country in the city index. Return JSON.")])
+
+        assert result["exit_reason"] == "text"
+        assert result["structured_output"] is None
+        assert result["step_count"] == 6
+        assert result["tool_call_counts"] == {"find_city": 3}
+
+    def test_a_new_run_gets_a_fresh_retry_budget(self):
+        hook = StructuredOutputHook(schema=CityInfo, max_retries=1)
+
+        first_agent = _agent(responses=["not json", "not json"], hook=hook)
+        first = first_agent.run(messages=[ChatMessage.from_user("Tell me about Paris")])
+
+        assert first["structured_output"] is None
+        assert first["step_count"] == 2
+
+        second_agent = _agent(responses=["not json", VALID_REPLY], hook=hook)
+        second = second_agent.run(messages=[ChatMessage.from_user("Tell me about Paris")])
+
+        assert second["structured_output"] == {"city": "Paris", "population": 2100000}
+        assert second["step_count"] == 2
 
     def test_skips_parsing_while_another_hook_keeps_the_agent_running(self, caplog):
         hook = StructuredOutputHook(schema=CityInfo, max_retries=0)
